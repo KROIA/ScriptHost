@@ -17,7 +17,7 @@ using namespace ScriptUiSupport;
 QJsonValue ScriptUi::items(QWidget* widget, const QJsonObject& options) const
 {
     const ItemGeometry::Provider* provider = ItemGeometry::providerFor(widget);
-    if (!provider)
+    if (!provider || !provider->list)
         throw ScriptError(QStringLiteral("a %1 has no items").arg(className(widget)));
     for (const char* key : {"rows", "columns"}) {
         const QJsonValue range = options.value(QLatin1String(key));
@@ -49,6 +49,8 @@ QJsonValue ScriptUi::itemAt(int x, int y) const
         const ItemGeometry::Provider* provider = ItemGeometry::providerFor(w);
         if (!provider)
             continue;
+        if (!provider->hit)
+            break;              // an application's provider without hits: the widget, no item
         ItemGeometry::ListContext context;
         context.root = m_root;
         context.textReadable = m_textReadable;

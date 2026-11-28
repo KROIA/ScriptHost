@@ -6,7 +6,7 @@
 
 #include "UnitTest.h"
 #include "TestSupport.h"
-#include "../../../widgets/src/ItemGeometry.h"
+#include "ItemGeometry.h"
 #include <QAbstractTableModel>
 #include <QComboBox>
 #include <QDialog>

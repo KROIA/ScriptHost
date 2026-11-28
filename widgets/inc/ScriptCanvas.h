@@ -116,18 +116,21 @@ struct CanvasShared;
 // to a part of the widget, ref as ui.items names it: {row, column} a cell,
 // {path, column} a tree item, {row} a list item, {section} a header section,
 // {index} a tab or an action, {index} a graphics item (its id), {part} a part
-// the style draws; {text: {from, to}} a range of its text. Without a ref:
-// the whole widget. The item's place comes from ItemGeometry at paint time,
+// the style draws; {text: {from, to}} a range of its text; {at: {x, y}} a
+// point and {rect: {x, y, width, height}} a rect in its coordinates. Without
+// a ref: the whole widget. follow: "item" keeps an item view's anchor on the
+// item that was there first, wherever sorting moves it (Anchor::Follow). The item's place comes from ItemGeometry at paint time,
 // so the shape follows scrolling, resizing, sorting, zooming and moves. It is
 // not drawn while the item is gone or out of view, the widget is hidden (or
 // an ancestor), hidden from scripts or one of ScriptHost's own, or in another
 // window than `target` (a menu or popup: attach a canvas to that window).
 // clip: true (the default) cuts the shape where the view cuts the item (the
 // viewport, the scroll areas, the window); not for arrows. Ids from ui.* work
-// without exposeWidgets(). What repaints: the anchored widget's and its
-// viewport's paints (a scroll, a layout change, a new value all repaint
-// them), its and its parents' moves, resizes, shows and hides; the canvas
-// repaints only when a resolved place changed.
+// without exposeWidgets(). Places come from Anchor::place() and what repaints
+// from an AnchorWatcher: the anchored widget's and its viewport's paints (a
+// scroll, a layout change, a new value all repaint them), its and its
+// parents' moves, resizes, shows and hides; the canvas repaints only when a
+// resolved place changed.
 //
 // Frames: gfx.onFrame(fn) calls fn(dt) - dt in milliseconds since its last
 // frame - at the screen's refresh rate (60 when unknown), from one GUI timer
@@ -209,10 +212,6 @@ private:
     // A watched widget moved, was shown, hidden or deleted (nullptr).
     void anchorsMoved(QObject* widget);
     QWidget* anchorWidget(const QString& name);
-    // Its moves, and its parents' (scrolling), repaint the layers that have it.
-    void watch(QWidget* widget);
-    // Its paints resolve the anchors again (later, once).
-    void watchPaints(QWidget* widget);
     // The widget of a widget or item anchor (texts[] of a frame), as last found.
     QWidget* anchoredWidget(const QString& key) const;
     // Where the widget or item is on the canvas; false when it is missing,

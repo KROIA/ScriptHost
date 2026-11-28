@@ -8,11 +8,12 @@
 // wrong arguments throw. The extras: transforms, paths, gradients, images,
 // shapes anchored to widgets, the frame loop, the helpers and the
 // application's draw functions. Item anchors (T-028): cells and graphics
-// items, followed while the view scrolls or zooms, clipped, hidden.
+// items, followed while the view scrolls or zooms, clipped, hidden. T-030:
+// points, rects, follow and an application's provider in gfx anchors.
 
 #include "UnitTest.h"
 #include "TestSupport.h"
-#include "../../../widgets/src/ItemGeometry.h"
+#include "ItemGeometry.h"
 #include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QGraphicsRectItem>
@@ -76,6 +77,8 @@ public:
         ADD_TEST(TST_ScriptCanvas::testItemAnchorErrors);
         ADD_TEST(TST_ScriptCanvas::testItemAnchorTabAndSlider);
         ADD_TEST(TST_ScriptCanvas::testItemAnchorTextAndScrollBar);
+        // T-030
+        ADD_TEST(TST_ScriptCanvas::testItemAnchorPointRectAndProvider);
     }
 
 private:
@@ -1500,6 +1503,45 @@ private:
         TEST_ASSERT(low.top() > bar.bottom());
         TEST_ASSERT(TestSupport::spin([&]() { return p.red(low) && !p.red(bar) && !p.red(lines); }));
         TEST_COMPARE(p.field.presented.value(id).size(), 1);
+    }
+
+    TEST_FUNCTION(testItemAnchorPointRectAndProvider)
+    {
+        TEST_START;
+
+        // The markers provider of TST_Anchor: {marker: n} at (10 n, 5), 8 x 8.
+        TST_Anchor::registerMarkers();
+        Field field(320, 240);
+        auto* markers = new QWidget(&field.target);
+        markers->setObjectName("anchorTestMarkers");
+        markers->setGeometry(20, 30, 200, 20);
+        markers->show();
+        auto* plain = new QWidget(&field.target);
+        plain->setObjectName("plain");
+        plain->setGeometry(20, 100, 100, 60);
+        plain->show();
+        Outcome out;
+        const Engine::RunId id = field.start(
+            "const marker = {widget: 'anchorTestMarkers', marker: 3};\n"
+            "const box = {widget: 'plain', rect: {x: 10, y: 10, width: 20, height: 20}};\n"
+            "const spot = {widget: 'plain', at: {x: 50, y: 40}, follow: 'item'};\n"
+            "gfx.rect(marker, {fill: 'red', stroke: 'none'});\n"
+            "gfx.rect(box, {fill: 'red', stroke: 'none'});\n"
+            "on('ask', () => log([marker, box, spot].map(a => JSON.stringify(gfx.widgetRect(a))).join(' ')));\n"
+            "gfx.present();",
+            out);
+        TEST_ASSERT(field.shown(id));
+        TEST_ASSERT(near(field.pixel(54, 39), Qt::red));
+        TEST_ASSERT(near(field.pixel(40, 120), Qt::red));
+        field.engine.postEvent("ask", QJsonObject());
+        const QString expected = rectString(QRect(50, 35, 8, 8)) + " " + rectString(QRect(30, 110, 20, 20)) + " "
+            + rectString(QRect(70, 140, 1, 1));
+        TEST_ASSERT(TestSupport::spin([&]() { return field.logs.value(id).contains(expected); }));
+
+        // The rect moves with its widget, without a present().
+        plain->move(120, 100);
+        TEST_ASSERT(TestSupport::spin([&]() { return near(field.pixel(140, 120), Qt::red); }));
+        TEST_ASSERT(!near(field.pixel(40, 120), Qt::red));
     }
 };
 

@@ -669,6 +669,9 @@ gfx.present();
 | `{widget, index}` | A tab, a toolbox page's button, an action of a menu or tool bar; in a `QGraphicsView`, the graphics item with that id |
 | `{widget, part}` | A part the style draws: `"handle"`, `"up"`, `"vertical.slider"`, ... |
 | `{widget, text: {from, to}}` | A range of the widget's text, as [`ui.textGeometry()`](#text) finds it. A range over several lines gets one shape around all of them |
+| `{widget, at: {x, y}}` | A point in the widget's coordinates (1 x 1). On a scroll area's content widget it scrolls with the content |
+| `{widget, rect: {x, y, width, height}}` | A rectangle in the widget's coordinates |
+| `{widget, marker: 3}`, ... | An item of the application's own widgets: see [Anchors for the application](#anchors-for-the-application) |
 | `{widget}` | The whole widget, as `gfx.widget()` |
 
 Every shape and `gfx.widgetRect()` take an anchor where they take a widget. An unknown field ends the run with a `TypeError` at the call (`gfx.rect: an anchor has no 'rows'`); a ref that the widget does not have draws nothing.
@@ -676,6 +679,12 @@ Every shape and `gfx.widgetRect()` take an anchor where they take a widget. An u
 **Where.** The place is worked out when the canvas paints, from where the item is now, as `ui` finds it. The shape follows scrolling, column resizing, sorting, zooming, splitters and window moves without a new `present()`.
 
 **Repainting.** The canvas watches the anchored widget and its viewport: their paints (a scroll, a new value, a layout change all repaint them), and moves, resizes, shows and hides of the widget and its parents. It then works the anchors out again, once, after the events, and repaints only when a place changed. Nothing is polled.
+
+**`follow`.** In a table, tree or list, `{row: 4}` is whatever item is in row 4 when the canvas paints. `follow: "item"` keeps the shape on the item that was there the first time it was found: sorted elsewhere, the shape goes along; filtered out, the shape waits until it is back; removed, the shape is gone for good. It pins the item in the model under every proxy model, so a `QSortFilterProxyModel` between view and data is no obstacle.
+
+```js
+gfx.rect({widget: 'inventoryTable', row: 4, column: 1, follow: 'item'}, {stroke: 'red', width: 3});
+```
 
 **`clip`.** By default (`clip: true`) a shape on an item is cut where the item is cut: at the view's viewport, the scroll areas around it and the window. A cell half scrolled out shows half its frame. `clip: false` draws the whole shape, also over the header or the scroll bar. Arrows are never cut.
 
@@ -1311,6 +1320,52 @@ The id in `{index}` is given to an item the first time a tool lists it, and stay
 - **A list view** finds its rows in view by going over all rows: fast for thousands of rows, slower for hundreds of thousands.
 - **Text in a big document**: a block of a `QTextEdit` that is not laid out yet gives no rectangles.
 
+## Anchors for the application
+
+What the canvas uses to place a shape on an item is public, for whatever else an application lays over its widgets: a speech bubble, a highlight, an overlay of its own.
+
+```cpp
+#include "ScriptHostWidgets.h"
+
+ScriptHost::Anchor cell(table, QJsonObject{{"row", 4}, {"column", 1}});
+cell.follow = ScriptHost::Anchor::Follow::Item;     // stay on the item when the table is sorted
+
+auto* watcher = new ScriptHost::AnchorWatcher(window, overlay);
+watcher->watch(cell);
+connect(watcher, &ScriptHost::AnchorWatcher::changed, overlay, [=]() {
+    const ScriptHost::AnchorPlace place = cell.place(window);   // in window coordinates
+    overlay->showFrame(place.isShown() ? place.rect : QRect(), place.clip);
+});
+```
+
+**`Anchor`** holds a widget, a ref as the [item anchor table](#item-anchors) lists it (without `widget`), `clip` and `follow`. `setFromJson()` reads the JSON form, `toJson()` writes it; the widget is the caller's to find. **`place(root)`** says where the anchor is now in `root`'s coordinates:
+
+| `state` | |
+|---|---|
+| `Shown` | `rect` is the item, not cut; `clip` is what the views around it leave: a scroll area's viewport for its items, the widget for its parts, `at` and `rect` |
+| `Hidden` | Not to be seen now: scrolled away, below a collapsed row, filtered out, the widget or an ancestor hidden, no such item (yet), not inside `root` |
+| `Gone` | For good: the widget was deleted, or the item a `follow: "item"` anchor pinned was removed |
+
+**`AnchorWatcher`** tells when to call `place()` again, without polling: `changed(widget)` at once when a watched widget or one of its ancestors up to the root moves, is resized, shown or hidden; `changed(nullptr)` after the event loop, once for all of them, when an item anchor's widget or viewport painted (a scroll, a sort, a new value, typing) or a watched widget was deleted. `place()` is cheap; calling it on every `changed` is the intended use.
+
+**The application's own items.** `ItemGeometry::registerProvider()` adds a provider for widgets ScriptHost does not know - a code editor of its own, a custom viewer, a chart:
+
+```cpp
+static bool isEditor(const QWidget* w) { return qobject_cast<const MyEditor*>(w) != nullptr; }
+static std::optional<QRect> lineRect(QWidget* w, const QJsonObject& ref)
+{
+    if (!ref.value("line").isDouble())
+        return std::nullopt;
+    return static_cast<MyEditor*>(w)->lineRect(ref.value("line").toInt());   // in the editor's coordinates
+}
+
+ScriptHost::ItemGeometry::Provider lines{"editor", isEditor, nullptr, lineRect, nullptr};
+lines.refKeys = {"line"};
+ScriptHost::ItemGeometry::registerProvider(lines);   // at start-up, before scripts run
+```
+
+From then on `{widget: 'editor', line: 12}` works in gfx, and `Anchor(editor, {{"line", 12}})` everywhere. `accepts` and `resolve` are required; `list` and `hit` are optional - without them `ui.items()` refuses the widget and `ui.itemAt()` gives no item on it. A registered provider comes before the built-in ones, so it can also take over a widget they know. `refKeys` names the keys `resolve` reads, so that gfx accepts them in an anchor; anchors of a scroll area other than `part`, `at` and `rect` are placed in its viewport. Its widget's paints are watched like any item anchor's: an editor that repaints when it scrolls needs nothing more.
+
 ## Requested runs
 
 `requestRun()` is for runs that somebody other than the user asks for: a plugin, a remote connection, an assistant.
@@ -1607,6 +1662,16 @@ Every `run*` signal names its run first.
 | `runPaused(id, line, method, arguments, variables)`, `runCallFinished(id, line, method, arguments, value, error)` | Debugger |
 | `runsChanged()` | `runs()` changed |
 | `enabledChanged(bool)`, `methodsChanged()`, `settingsChanged()` | Switches and locks |
+
+## New in 2.5
+
+2.5 makes anchors a part of the API, for more than the canvas:
+
+- [Anchors for the application](#anchors-for-the-application): `Anchor`, `AnchorPlace` and `AnchorWatcher` place anything an application lays over its widgets on an item, follow it and cut it where the view cuts it. `ItemGeometry` is public.
+- `ItemGeometry::registerProvider()`: the application's own widgets get refs that work in gfx, `ui` and every `Anchor`.
+- [Item anchors](#item-anchors) take `at` (a point) and `rect` (a rectangle) in the widget's coordinates, and `follow: "item"`, which keeps a shape on an item of a table, tree or list when it is sorted or filtered.
+
+Nothing changes for existing scripts.
 
 ## New in 2.4
 

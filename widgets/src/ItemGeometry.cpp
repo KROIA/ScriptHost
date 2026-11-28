@@ -10,15 +10,35 @@ namespace ItemGeometry
 
 // ------------------------------------------------------------ providers
 
-const QList<Provider>& providers()
+namespace
+{
+
+QList<Provider>& registry()
 {
     // One line per widget family (its providers() in its own .cpp file),
     // the most specific first.
-    static const QList<Provider> all = QList<Provider>()
+    static QList<Provider> all = QList<Provider>()
         + itemViewProviders()       // ItemGeometryViews.cpp (T-025)
         + graphicsProviders()       // ItemGeometryGraphics.cpp (T-027)
         + widgetPartProviders();    // ItemGeometryParts.cpp (T-026)
     return all;
+}
+
+} // namespace
+
+const QList<Provider>& providers()
+{
+    return registry();
+}
+
+void registerProvider(const Provider& provider)
+{
+    if (!provider.accepts || !provider.resolve) {
+        qWarning("ScriptHost::ItemGeometry: a provider needs accepts and resolve: '%s'",
+                 provider.kind ? provider.kind : "");
+        return;
+    }
+    registry().prepend(provider);
 }
 
 const Provider* providerFor(const QWidget* widget)

@@ -387,6 +387,14 @@ bool is(const QWidget* widget)
 
 } // namespace
 
+QModelIndex modelIndex(const QWidget* widget, const QJsonObject& ref)
+{
+    const auto* view = qobject_cast<const QAbstractItemView*>(widget);
+    if (!view || qobject_cast<const QHeaderView*>(view))
+        return QModelIndex();
+    return indexOf(view, ref);
+}
+
 QList<Provider> itemViewProviders()
 {
     return {{"header", is<QHeaderView>, listItems, resolve, hit},

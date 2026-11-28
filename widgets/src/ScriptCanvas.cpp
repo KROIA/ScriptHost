@@ -1,8 +1,8 @@
 #include "ScriptCanvas.h"
+#include "Anchor.h"
+#include "AnchorWatcher.h"
 #include "CanvasExtension.h"
-#include "ItemGeometry.h"
 #include "ScriptUiSupport.h"
-#include <QAbstractScrollArea>
 #include <QChildEvent>
 #include <QFontMetricsF>
 #include <QImage>
@@ -33,10 +33,8 @@ struct CanvasDraw
 // An item anchor, read once from its text (kItemAnchor + JSON).
 struct CanvasAnchor
 {
-    QJsonValue        widget;       // its objectName or its id
-    QJsonObject       ref;          // the item; empty: the whole widget
-    bool              clip = true;
-    QPointer<QWidget> found;
+    QJsonValue widget;              // its objectName or its id
+    Anchor     anchor;              // its widget: as last found
 };
 
 // What is on screen: the newest frame each run presented, by run - in
@@ -48,11 +46,9 @@ struct CanvasLayers
     QHash<QString, QImage>                 images;
     QHash<QString, CanvasDraw>             draws;
     QHash<QString, QPointer<QWidget>>      widgets;    // anchors found by name
-    QSet<QObject*>                         watched;    // anchors and their parents
     // ponytail: item anchors by their text, never pruned; prune with the frames if scripts make thousands.
     QHash<QString, CanvasAnchor>           items;
-    QSet<QObject*>                         painted;    // item anchors and their viewports
-    bool                                   resolveQueued = false;
+    AnchorWatcher*                         watcher = nullptr;  // anchors, their parents and viewports
     QTimer*                                frameTimer = nullptr;
 };
 
@@ -237,6 +233,8 @@ ScriptCanvas::ScriptCanvas(ScriptEngine* engine, QWidget* target)
     setAttribute(Qt::WA_TransparentForMouseEvents);
     setFocusPolicy(Qt::NoFocus);
     m_shared->canvas = this;
+    m_layers->watcher = new AnchorWatcher(target, this);
+    connect(m_layers->watcher, &AnchorWatcher::changed, this, [this](QWidget* widget) { anchorsMoved(widget); });
     if (!target) {
         qWarning("ScriptHost::ScriptCanvas: no target widget");
         return;
@@ -260,11 +258,9 @@ ScriptCanvas::~ScriptCanvas()
         m_shared->canvas = nullptr;
         m_shared->pending.clear();
     }
-    // The filter reads m_layers, which goes before QWidget's destructor.
-    for (QObject* watched : std::as_const(m_layers->watched))
-        watched->removeEventFilter(this);
-    for (QObject* watched : std::as_const(m_layers->painted))
-        watched->removeEventFilter(this);
+    // Its signal reaches m_layers, which goes before QWidget's destructor.
+    delete m_layers->watcher;
+    m_layers->watcher = nullptr;
     if (parentWidget())
         parentWidget()->removeEventFilter(this);
     if (m_engine && m_engine->property(kOwner).toULongLong() == qulonglong(quintptr(this))) {
@@ -478,39 +474,14 @@ QWidget* ScriptCanvas::anchorWidget(const QString& name)
             break;
         }
     }
-    watch(found);
+    m_layers->watcher->watch(found);
     return found;
-}
-
-void ScriptCanvas::watch(QWidget* widget)
-{
-    QWidget* target = parentWidget();
-    for (QWidget* w = widget; w && w != target; w = w->parentWidget()) {
-        if (m_layers->watched.contains(w))
-            break;
-        m_layers->watched.insert(w);
-        w->installEventFilter(this);
-        connect(w, &QObject::destroyed, this, [this, w]() {
-            m_layers->watched.remove(w);
-            // Later: its parent may be going too.
-            QMetaObject::invokeMethod(this, [this]() { anchorsMoved(nullptr); }, Qt::QueuedConnection);
-        });
-    }
-}
-
-void ScriptCanvas::watchPaints(QWidget* widget)
-{
-    if (m_layers->painted.contains(widget))
-        return;
-    m_layers->painted.insert(widget);
-    widget->installEventFilter(this);
-    connect(widget, &QObject::destroyed, this, [this, widget]() { m_layers->painted.remove(widget); });
 }
 
 QWidget* ScriptCanvas::anchoredWidget(const QString& key) const
 {
     if (key.startsWith(kItemAnchor))
-        return m_layers->items.value(key).found;
+        return m_layers->items.value(key).anchor.widget;
     return m_layers->widgets.value(key);
 }
 
@@ -530,20 +501,23 @@ bool ScriptCanvas::itemRect(const QString& key, QRectF& rect, QRectF* clip)
     QWidget* target = parentWidget();
     auto it = m_layers->items.find(key);
     if (it == m_layers->items.end()) {
-        CanvasAnchor anchor;
-        anchor.ref = QJsonDocument::fromJson(key.mid(1).toUtf8()).object();    // made by the glue
-        anchor.widget = anchor.ref.take(QStringLiteral("widget"));
-        anchor.clip = anchor.ref.take(QStringLiteral("clip")).toBool(true);
-        it = m_layers->items.insert(key, anchor);
+        CanvasAnchor item;
+        const QJsonObject json = QJsonDocument::fromJson(key.mid(1).toUtf8()).object();    // made by the glue
+        item.widget = json.value(QStringLiteral("widget"));
+        // ponytail: a wrong clip / follow / at / rect value reads as no anchor (nothing drawn);
+        // a TypeError in the glue if scripts trip over it.
+        if (!item.anchor.setFromJson(json))
+            item.widget = QJsonValue();
+        it = m_layers->items.insert(key, item);
     }
-    CanvasAnchor& anchor = *it;
+    CanvasAnchor& item = *it;
     QWidget* widget = nullptr;
-    if (anchor.widget.isString()) {
-        widget = anchorWidget(anchor.widget.toString());
-    } else {
+    if (item.widget.isString()) {
+        widget = anchorWidget(item.widget.toString());
+    } else if (item.widget.isDouble()) {
         // An id from ui.*: no ScriptUi needed, the widget keeps it.
-        widget = anchor.found;
-        const int id = anchor.widget.toInt(0);
+        widget = item.anchor.widget;
+        const int id = item.widget.toInt(0);
         if (!widget || !target->isAncestorOf(widget) || widget->property(kWidgetId).toInt() != id) {
             widget = nullptr;
             // ponytail: a scan of the target's children while the id is not
@@ -556,50 +530,27 @@ bool ScriptCanvas::itemRect(const QString& key, QRectF& rect, QRectF* clip)
                     break;
                 }
             }
-            watch(widget);
         }
     }
-    anchor.found = widget;
-    if (!widget || widget->window() != target->window() || !widget->isVisibleTo(target))
+    if (item.anchor.widget != widget) {
+        // Another widget: a pin on the old one's model means nothing here.
+        item.anchor.widget = widget;
+        item.anchor.pinned = QPersistentModelIndex();
+        item.anchor.isPinned = false;
+    }
+    if (!widget)
+        return false;
+    m_layers->watcher->watch(item.anchor);
+    const AnchorPlace place = item.anchor.place(target);
+    if (!place.isShown())
         return false;
     for (const QWidget* w = widget; w != target; w = w->parentWidget()) {
         if (ScriptUiSupport::isExcluded(w))
             return false;
     }
-    // A scroll area's items live in its viewport; the parts the style draws
-    // (its scroll bars) do not.
-    QWidget* area = widget;
-    auto* scrollArea = qobject_cast<QAbstractScrollArea*>(widget);
-    if (scrollArea && !anchor.ref.isEmpty() && !anchor.ref.contains(QStringLiteral("part")))
-        area = scrollArea->viewport();
-    watchPaints(widget);
-    if (scrollArea)
-        watchPaints(scrollArea->viewport());
-
-    std::optional<QRect> local;
-    if (anchor.ref.isEmpty()) {
-        local = widget->rect();
-    } else if (anchor.ref.contains(QStringLiteral("text"))) {
-        const QJsonObject range = anchor.ref.value(QStringLiteral("text")).toObject();
-        const QList<QRect> lines = ItemGeometry::hasTextPositions(widget)
-            ? ItemGeometry::textRects(widget, range.value(QStringLiteral("from")).toInt(),
-                                      range.value(QStringLiteral("to")).toInt())
-            : QList<QRect>();
-        // ponytail: one shape over the range's lines; a shape per line if scripts need it.
-        for (const QRect& line : lines)
-            local = local ? *local | line : line;
-    } else {
-        local = ItemGeometry::itemRect(widget, anchor.ref);
-    }
-    if (!local)
-        return false;
-    const QRect inArea = local->translated(area->mapFrom(widget, QPoint()));
-    if (ItemGeometry::visiblePart(area, inArea).isEmpty())
-        return false;
-    const QPoint offset = area->mapTo(target, QPoint());
-    rect = QRectF(inArea.translated(offset));
-    if (clip && anchor.clip)
-        *clip = QRectF(ItemGeometry::visiblePart(area, area->rect()).translated(offset));
+    rect = QRectF(place.rect);
+    if (clip && item.anchor.clip)
+        *clip = QRectF(place.clip);
     return true;
 }
 
@@ -735,30 +686,6 @@ bool ScriptCanvas::eventFilter(QObject* watched, QEvent* event)
                 if (!onTop())
                     raise();
             }, Qt::QueuedConnection);
-        }
-    } else {
-        switch (event->type()) {
-        case QEvent::Move:
-        case QEvent::Resize:
-        case QEvent::Show:
-        case QEvent::Hide:
-            if (m_layers->watched.contains(watched))
-                anchorsMoved(watched);
-            break;
-        case QEvent::Paint:
-            // A scroll, a layout change, a sort, a zoom, a new value: each
-            // repaints an item anchor's widget or viewport. Resolved after
-            // the paint, once for all paints until then.
-            if (m_layers->painted.contains(watched) && !m_layers->resolveQueued) {
-                m_layers->resolveQueued = true;
-                QMetaObject::invokeMethod(this, [this]() {
-                    m_layers->resolveQueued = false;
-                    anchorsMoved(nullptr);
-                }, Qt::QueuedConnection);
-            }
-            break;
-        default:
-            break;
         }
     }
     return QWidget::eventFilter(watched, event);

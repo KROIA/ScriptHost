@@ -1,10 +1,12 @@
 #include "CanvasExtension.h"
+#include "ItemGeometry.h"
 #include "ScriptCanvas.h"
 #include <QColor>
 #include <QFontMetricsF>
 #include <QJSValueIterator>
 #include <QMetaObject>
 #include <QMutexLocker>
+#include <QRegularExpression>
 #include <QSemaphore>
 #include <cmath>
 #include <utility>
@@ -93,7 +95,8 @@ QString CanvasExtension::declaration() const
         "  /** A widget of the window by its objectName, found when drawn: shapes drawn on it\n"
         "      follow it, and are not drawn while it is hidden or missing. An item anchor also names\n"
         "      an item as ui.items does - {row, column}, {path, column}, {row}, {section}, {index},\n"
-        "      {part} - or a range of its text, {text: {from, to}}; `widget` may then be an id from\n"
+        "      {part} - a range of its text, {text: {from, to}}, or a point {at} or rect {rect} in its\n"
+        "      coordinates; `widget` may then be an id from\n"
         "      ui.*. It is not drawn while the item is gone or out of view, or in another window.\n"
         "      clip (default true): cut where the view cuts the item. */\n"
         "  interface Widget {\n"
@@ -105,7 +108,14 @@ QString CanvasExtension::declaration() const
         "    readonly index?: number;\n"
         "    readonly part?: string;\n"
         "    readonly text?: { from: number; to: number };\n"
+        "    /** A point in the widget's coordinates. */\n"
+        "    readonly at?: { x: number; y: number };\n"
+        "    /** A rect in the widget's coordinates. */\n"
+        "    readonly rect?: { x: number; y: number; width: number; height: number };\n"
         "    readonly clip?: boolean;\n"
+        "    /** An item view's item: \"position\" (default) the item at the ref each time, \"item\" the item\n"
+        "        that was there first, wherever sorting moves it. */\n"
+        "    readonly follow?: \"position\" | \"item\";\n"
         "  }\n"
         "  interface Path {\n"
         "    moveTo(x: number, y: number): Path;\n"
@@ -207,6 +217,27 @@ QObject* CanvasExtension::createRunObject(const ScriptRunContext& context)
     return new CanvasRunObject(context, m_shared);
 }
 
+namespace
+{
+
+// The keys an item anchor may have, quoted for the glue: the anchor's own,
+// the built-in refs' and the ones registered providers read.
+QString refKeyList()
+{
+    static const QRegularExpression identifier(QStringLiteral("^[A-Za-z_$][\\w$]*$"));
+    QStringList keys{"widget", "clip", "follow", "at", "rect", "text", "row", "column", "path", "section",
+                     "index", "part"};
+    for (const ItemGeometry::Provider& provider : ItemGeometry::providers()) {
+        for (const QString& key : provider.refKeys) {
+            if (identifier.match(key).hasMatch() && !keys.contains(key))
+                keys << key;
+        }
+    }
+    return QLatin1Char('\'') + keys.join(QStringLiteral("', '")) + QLatin1Char('\'');
+}
+
+} // namespace
+
 QString CanvasExtension::glue() const
 {
     // Every argument passed: the engine refuses a call with fewer than the
@@ -222,7 +253,8 @@ QString CanvasExtension::glue() const
         "    function isW(a) {\n"
         "        return a !== null && typeof a === 'object' && (typeof a.widget === 'string' || typeof a.widget === 'number');\n"
         "    }\n"
-        "    var refKeys = ['widget', 'row', 'column', 'path', 'section', 'index', 'part', 'text', 'clip'];\n"
+        "    var refKeys = [")
+        + refKeyList() + QStringLiteral("];\n"
         "    // A widget anchor: its name. An item anchor: \\u0001 and its JSON (kItemAnchor).\n"
         "    function key(a, f) {\n"
         "        var k = Object.keys(a);\n"
