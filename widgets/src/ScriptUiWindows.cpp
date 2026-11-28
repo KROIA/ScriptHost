@@ -98,7 +98,10 @@ void ScriptUi::addCoverage(QJsonObject* info, QWidget* widget) const
     for (QWidget* other : QApplication::topLevelWidgets()) {
         // Overlays that let the mouse through do not count as covering.
         if (visible.isEmpty() || other == own || !other->isVisible() || other->isMinimized()
-            || other->windowType() == Qt::Desktop || other->testAttribute(Qt::WA_TransparentForMouseEvents)
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+            || other->windowType() == Qt::Desktop   // no-op and deprecated since Qt 6
+#endif
+            || other->testAttribute(Qt::WA_TransparentForMouseEvents)
             || (other->windowFlags() & Qt::WindowTransparentForInput)
             || !other->frameGeometry().intersects(global) || !isAbove(other, own))
             continue;
