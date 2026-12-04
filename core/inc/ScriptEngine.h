@@ -175,6 +175,11 @@ public:
         int maxConcurrentRuns = 8;      // runs at the same time; 0 = no limit
         int maxQueuedEvents   = 1000;   // events waiting per run (postEvent); when
                                         // full, the oldest is dropped; 0 = no limit
+        int maxMemoryMb       = 0;      // best effort: how much the process's memory
+                                        // may grow while a run goes on, checked every
+                                        // 50 ms; beyond it the run is stopped (phase
+                                        // "limit"). Counts the whole process, other
+                                        // runs included. 0 = no limit (default)
     };
     void setLimits(const Limits& limits);
     Limits limits() const { return m_limits; }
@@ -325,6 +330,17 @@ public:
     // Nothing happens for an id that is not active.
     void stop(RunId id);
     void stopAll();
+    // Stops every run and waits for none: each ends at once with
+    // {"phase":"cancelled"} - one whose thread was over already with its own
+    // result - its callback called. A run whose thread has not
+    // ended yet is let go of and cleans up after itself when it does - for an
+    // application that must not wait at exit for a script that hangs.
+    void abandon();
+    // How long the destructor waits for the stopped runs to end, in ms; a run
+    // still going after that is let go of, as by abandon(). Default 3000;
+    // negative = wait as long as it takes.
+    void setShutdownTimeout(int ms);
+    int  shutdownTimeout() const { return m_shutdownTimeoutMs; }
 
     // ---- Events -----------------------------------------------------------
     // A script subscribes with on(name, fn) and unsubscribes with
@@ -361,9 +377,12 @@ public:
     // apply the same opt-in: isEventAllowedForRun(callingRun(), "mouse").
     bool isEventAllowedForRun(RunId id, const QString& name) const;
     // While a method's handler runs: the run that called it, else 0. An
-    // asynchronous handler sees it only until it returns. With
+    // asynchronous handler sees it only until it returns. While the handler
+    // runs a nested event loop (QDialog::exec()), code that loop runs sees 0,
+    // or the run of a handler the loop called; the handler sees its own run
+    // again once the loop returns. Engine thread only. With
     // isExternalRun(), a handler can treat requested runs apart.
-    RunId callingRun() const { return m_callingRun; }
+    RunId callingRun() const;
 
     struct Request
     {
@@ -494,6 +513,7 @@ private:
     QSet<QByteArray>  m_approvedThisSession;    // hashes of approved code
     int         m_apiBudget = 6000;
     Limits      m_limits;
+    int         m_shutdownTimeoutMs = 3000;
     bool        m_userMayEdit = true;
     bool        m_debuggerEnabled = true;
     QPointer<ScriptLibrary> m_library;
@@ -507,6 +527,7 @@ private:
     QMap<RunId, Run*>   m_active;           // the runs in progress, owned
     RunId               m_lastRunId = 0;
     RunId               m_callingRun = 0;   // callingRun()
+    int                 m_callingLoopLevel = 0; // event loop level m_callingRun was set at
     QList<RunRecord>    m_runs;
 };
 

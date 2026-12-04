@@ -49,6 +49,7 @@ struct ScriptRunConfig
     QList<ScriptMethodInfo> methods;
     int  maxCalls = 5000;       // 0 = no limit
     int  maxLogLines = 200;
+    int  maxMemoryMb = 0;       // Limits::maxMemoryMb, for the message; the engine checks it
     bool compileOnly = false;   // syntax check: nothing is installed, nothing is called
     bool dryRun = false;        // methods that change something are recorded, not called
     bool debug = false;         // stops at calls on request, reports every call
@@ -61,13 +62,17 @@ struct ScriptRunConfig
     QHash<QString, QStringList> hiddenMembers;          // by extension: the members switched off
 };
 
+// The memory the process uses in bytes (Windows: private bytes, Linux: the
+// resident set); -1 where it cannot be read. For Limits::maxMemoryMb.
+qint64 processMemoryBytes();
+
 // State both threads touch, under `mutex`.
 struct ScriptRunShared
 {
     QMutex         mutex;
     QWaitCondition wake;
     bool           stop = false;
-    QString        stopReason;      // "cancelled", "timeout", "limit", "approval"
+    QString        stopReason;      // "cancelled", "timeout", "limit", "approval", "memory"
     // The call the script is waiting for.
     quint64        pendingId = 0;
     bool           resultReady = false;

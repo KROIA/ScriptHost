@@ -5,10 +5,12 @@
 #include "ScriptSchema.h"
 #include "ScriptSource.h"
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QFileDevice>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QScopedValueRollback>
+#include <QThread>
 #include <QTimer>
 #include <algorithm>
 #include <atomic>
@@ -74,6 +76,7 @@ struct ScriptCompletion::State
 {
     QString                             name;       // of the method, for the message
     std::function<void(const QString&)> deliver;    // takes the payload; any thread
+    std::function<bool()>               cancelled;  // the run was stopped; any thread
     std::atomic<bool>                   done{false};
 };
 
@@ -86,9 +89,22 @@ void ScriptCompletion::finish(const QJsonValue& value) const
 
 void ScriptCompletion::fail(const QString& message) const
 {
+    fail(message, QJsonObject());
+}
+
+void ScriptCompletion::fail(const QString& message, const QJsonObject& details) const
+{
     if (!d || d->done.exchange(true))
         return;
-    d->deliver(errorPayload(d->name + QStringLiteral(": ") + message));
+    QJsonObject payload{{"e", d->name + QStringLiteral(": ") + message}};
+    if (!details.isEmpty())
+        payload["d"] = details;
+    d->deliver(QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact)));
+}
+
+bool ScriptCompletion::isCancelled() const
+{
+    return !d || (d->cancelled && d->cancelled());
 }
 
 // ------------------------------------------------------------ construction
@@ -115,18 +131,74 @@ ScriptEngine::ScriptEngine(QObject* parent)
     registerBuiltins();
 }
 
+namespace
+{
+
+// A runner whose thread does not end: no longer the engine's, and deleted
+// once its thread is over. ponytail: deliberately leaked when no event loop
+// runs any more by then (at exit) - better than an exit that never comes.
+void letGo(ScriptRunner* runner)
+{
+    // Its time limit and memory watch: nothing left to stop.
+    qDeleteAll(runner->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly));
+    runner->disconnect();
+    runner->setParent(nullptr);
+    QObject::connect(runner, &QThread::finished, runner, &QObject::deleteLater);
+    if (runner->isFinished())   // ended before the connection was made
+        runner->deleteLater();
+}
+
+} // namespace
+
 ScriptEngine::~ScriptEngine()
 {
-    // All stopped first, so that they end side by side.
+    // All stopped first, so that they end side by side. The stop also
+    // interrupts the JavaScript engine of each (QJSEngine::setInterrupted).
     for (Run* active : std::as_const(m_active))
         active->runner->requestStop(QStringLiteral("cancelled"));
+    const QDeadlineTimer deadline = m_shutdownTimeoutMs < 0 ? QDeadlineTimer(QDeadlineTimer::Forever)
+                                                            : QDeadlineTimer(qint64(m_shutdownTimeoutMs));
     for (auto it = m_active.cbegin(); it != m_active.cend(); ++it) {
         Run* active = it.value();
-        active->runner->wait();
-        delete active->runner;
-        for (const QSharedPointer<ScriptExtension>& extension : std::as_const(active->extensions))
-            extension->runEnded(it.key());
+        const bool ended = deadline.isForever()
+            ? active->runner->wait()
+            : active->runner->wait(ulong(qMax<qint64>(0, deadline.remainingTime())));
+        if (ended) {
+            delete active->runner;
+            for (const QSharedPointer<ScriptExtension>& extension : std::as_const(active->extensions))
+                extension->runEnded(it.key());
+        } else {
+            // runEnded() is not called: the run's thread may still use what it would tear down.
+            qWarning("ScriptHost: script run %llu did not stop within %d ms; its thread is left behind",
+                     static_cast<unsigned long long>(it.key()), m_shutdownTimeoutMs);
+            letGo(active->runner);
+        }
         delete active;
+    }
+}
+
+void ScriptEngine::setShutdownTimeout(int ms)
+{
+    m_shutdownTimeoutMs = ms;
+}
+
+void ScriptEngine::abandon()
+{
+    const QList<RunId> ids = m_active.keys();
+    for (RunId id : ids)
+        m_active.value(id)->runner->requestStop(QStringLiteral("cancelled"));
+    for (RunId id : ids) {
+        Run* active = m_active.value(id);
+        if (!active)
+            continue;   // a callback below abandoned it already
+        if (active->runner->isFinished()) {
+            onRunCompleted(id, active->runner->result());   // ended by itself: its own result
+            continue;
+        }
+        letGo(active->runner);
+        active->runner = nullptr;
+        active->extensions.clear();     // see ~ScriptEngine: no runEnded()
+        onRunCompleted(id, scriptError(QStringLiteral("cancelled"), QStringLiteral("the script was abandoned")));
     }
 }
 
@@ -142,13 +214,16 @@ void ScriptEngine::registerBuiltins()
 
     ScriptMethod log(QStringLiteral("log"));
     log.setDescription(QStringLiteral("Writes a line to the script log: the user sees it, and the last "
-                                      "lines come back with the result. Takes any number of values."))
+                                      "lines come back with the result. Takes any number of values. A "
+                                      "variable of the script named log hides it; __log is always this "
+                                      "function."))
        .setGroup(group).setReadOnly(true)
        .addRawParameter(QStringLiteral("value"), QJsonObject{{"description", "What to write"}});
     add(log);
 
-    // The same as log, under the names known from elsewhere.
-    for (const char* name : {"print", "console.log"}) {
+    // The same as log, under the names known from elsewhere, and under one a
+    // script does not take for a variable of its own.
+    for (const char* name : {"print", "console.log", "__log"}) {
         ScriptMethod alias(QString::fromLatin1(name));
         alias.setDescription(QStringLiteral("The same as log: writes a line to the script log. Takes any "
                                             "number of values."))
@@ -1268,6 +1343,16 @@ bool ScriptEngine::isEventAllowedForRun(RunId id, const QString& name) const
     return active && (!active->record.external || isEventAllowed(active->requestedEvents, name));
 }
 
+ScriptEngine::RunId ScriptEngine::callingRun() const
+{
+    // A handler in a nested event loop (a dialog's exec()) is still on the
+    // stack, but what that loop runs - another run's events, timers - was
+    // not called by it. A handler called from the nested loop sets its own.
+    // ponytail: processEvents() keeps the loop level, so a handler pumping
+    // events that way still shows its run; track the dispatcher if that matters.
+    return QThread::currentThread()->loopLevel() == m_callingLoopLevel ? m_callingRun : 0;
+}
+
 ScriptEngine::Run* ScriptEngine::debugRun() const
 {
     for (Run* active : m_active) {
@@ -1346,6 +1431,7 @@ ScriptEngine::RunId ScriptEngine::run(const QString& code, const RunOptions& opt
     config.argsJson = compactJson(options.args);
     config.maxCalls = options.maxCalls < 0 ? m_limits.maxCalls : options.maxCalls;
     config.maxLogLines = m_limits.maxLogLines;
+    config.maxMemoryMb = m_limits.maxMemoryMb;
     config.dryRun = options.dryRun;
     config.debug = options.debug;
     config.statements = options.debug && options.statements;
@@ -1444,8 +1530,27 @@ ScriptEngine::RunId ScriptEngine::run(const QString& code, const RunOptions& opt
     // A paused script is waiting for the user, not running away. The timer
     // goes with the runner.
     const int timeoutMs = options.timeoutMs < 0 ? m_limits.timeoutMs : options.timeoutMs;
-    if (!options.debug && timeoutMs > 0)
-        QTimer::singleShot(timeoutMs, runner, [runner]() { runner->requestStop(QStringLiteral("timeout")); });
+    // Timers that are children of the runner, so that letGo() can end them.
+    if (!options.debug && timeoutMs > 0) {
+        auto* limit = new QTimer(runner);
+        limit->setSingleShot(true);
+        connect(limit, &QTimer::timeout, runner, [runner]() { runner->requestStop(QStringLiteral("timeout")); });
+        limit->start(timeoutMs);
+    }
+    // ponytail: the whole process's growth since the start, polled; other
+    // runs and the application count too, and a fast script overshoots by
+    // what it allocates in 50 ms. QJSEngine has no heap limit of its own.
+    // Not in the debugger either: a paused run holds what it has.
+    const qint64 baseline = !options.debug && m_limits.maxMemoryMb > 0 ? processMemoryBytes() : -1;
+    if (baseline >= 0) {
+        const qint64 maxBytes = qint64(m_limits.maxMemoryMb) * 1024 * 1024;
+        auto* watch = new QTimer(runner);
+        connect(watch, &QTimer::timeout, runner, [runner, baseline, maxBytes]() {
+            if (processMemoryBytes() - baseline > maxBytes)
+                runner->requestStop(QStringLiteral("memory"));
+        });
+        watch->start(50);
+    }
     emit runStarted(id, options.name, options.external);
     runner->start();
     return id;
@@ -1456,8 +1561,10 @@ void ScriptEngine::onRunCompleted(RunId id, const QJsonObject& result)
     Run* active = m_active.take(id);
     if (!active)
         return;
-    active->runner->wait();
-    active->runner->deleteLater();
+    if (active->runner) {   // abandon() let go of it
+        active->runner->wait();
+        active->runner->deleteLater();
+    }
     for (const QSharedPointer<ScriptExtension>& extension : std::as_const(active->extensions))
         extension->runEnded(id);
 
@@ -1499,7 +1606,10 @@ void ScriptEngine::onCallRequested(RunId id, quint64 call, const QString& name, 
         return;
     }
     const Entry entry = it.value();
+    // Restored on return: a handler called from another handler's nested
+    // event loop hands the outer one its run back.
     const QScopedValueRollback<RunId> calling(m_callingRun, id);
+    const QScopedValueRollback<int> callingLevel(m_callingLoopLevel, QThread::currentThread()->loopLevel());
 
     QJsonObject args;
     QString problem;
@@ -1514,6 +1624,10 @@ void ScriptEngine::onCallRequested(RunId id, quint64 call, const QString& name, 
         completion.d = QSharedPointer<ScriptCompletion::State>::create();
         completion.d->name = name;
         completion.d->deliver = deliver;
+        completion.d->cancelled = [shared]() {
+            QMutexLocker lock(&shared->mutex);
+            return shared->stop;
+        };
         try {
             entry.asyncHandler(args, completion);
         } catch (const std::exception& e) {

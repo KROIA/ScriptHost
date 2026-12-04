@@ -122,6 +122,15 @@ engine->registerAsyncMethod(method, [](const QJsonObject& args, ScriptHost::Scri
 
 Handlers run on the thread of the engine (the GUI thread) and may touch widgets and application data. The script runs on a thread of its own and waits; the application stays responsive. To fail a call, throw `ScriptHost::ScriptError` (or call `done.fail`). An asynchronous handler returns at once; `ScriptCompletion` can be copied and called from any thread, and only its first call counts.
 
+`done.fail(message, details)` puts the properties of the `details` object on the `Error` the script catches, besides its message - `e.reason`, `e.code` - so a script can tell failures apart without reading the text (`message`, `name` and `stack` are not overwritten):
+
+```cpp
+done.fail("the server refused", QJsonObject{{"reason", "rate_limited"}, {"code", 429}});
+// in the script: try { net.fetch(url); } catch (e) { if (e.reason === "rate_limited") sleep(1000); }
+```
+
+`done.isCancelled()` turns true once the run that made the call was stopped - `stop()`, a limit, the engine going away. Nobody waits for the answer then; a handler working on a long job, on a thread of its own, checks it and gives up.
+
 Registering a name again replaces the method; `unregisterMethod(name)` removes it.
 
 ### Built-in methods
@@ -130,6 +139,7 @@ Registering a name again replaces the method; `unregisterMethod(name)` removes i
 |---|---|
 | `log(...values)` | A line in the script log, the values joined by spaces: shown in the editor and the Runs list, signal `runLog`, the output device (see [Output](#output)); the last lines go back with the result |
 | `print(...values)`, `console.log(...values)` | The same as `log` |
+| `__log(...values)` | The same as `log`, under a name a script does not use for its own variables: a script that declares a variable `log` hides the built-in, `__log` still reaches it |
 | `progress(done, total, text)` | Signal `runProgress`, for a status line of the application |
 | `sleep(ms)` | Waits; the application stays responsive. `stop()` ends the wait |
 | `pause(label)` | Stops in the debugger; does nothing otherwise |
@@ -303,8 +313,11 @@ limits.maxCalls          = 5000;     // method calls per run; 0 = none
 limits.maxLogLines       = 200;      // the latest lines a run keeps of its log
 limits.maxConcurrentRuns = 8;        // runs at the same time; 0 = no limit
 limits.maxQueuedEvents   = 1000;     // events waiting per run; the oldest dropped when full; 0 = no limit
+limits.maxMemoryMb       = 0;        // best effort, see below; 0 = no limit
 engine->setLimits(limits);
 ```
+
+`maxMemoryMb` is a safety net, not a heap limit: QJSEngine has no limit of its own. Every 50 ms the engine reads how much memory the process uses (Windows: private bytes, Linux: the resident set) and stops a run once the process has grown by more than `maxMemoryMb` since the run started, with phase `limit` and `the script used more than 64 MB of memory and was stopped`. It counts the whole process - other runs and the application too - and a script that allocates fast gets somewhat further than the limit before the next check. On other systems it does nothing.
 
 `timeoutMs` and `maxCalls` apply to every run that does not choose its own (`RunOptions::timeoutMs`, `maxCalls`; see [Running until stopped](#running-until-stopped)). `ScriptMethod::setMaxCallsPerRun(n)` limits one method on top of that. Every run counts for itself, from zero. `maxLogLines` and `maxQueuedEvents` hold for every run, requested ones included.
 
@@ -477,7 +490,7 @@ engine->allowEventForRequestedRuns("mouse");    // clicks, and input.mouse()
 
 An allowed name also covers its family. An event name with colons, such as `"ui:7:clicked"`, reaches a requested run when the full name or its first part (`"ui"`) is allowed. So `allowEventForRequestedRuns("ui")` lets requested runs receive [widget signals](#signals-as-events). `isEventAllowedForRequestedRuns()` answers by the same rule. **Changed in 2.3.0:** before, only the exact name counted. An application that allowed `"sensor"` and also posts events named like `"sensor:temperature"` now lets requested runs receive those too.
 
-Method handlers can apply the same rule: `callingRun()` is the run whose call is being handled (0 outside a handler; an asynchronous handler sees it only until it returns), and `isExternalRun(callingRun())` tells whether it is a requested one. `isEventAllowedForRun(callingRun(), name)` applies the opt-in as the run's `on()` does: true for a run that is not requested, and for a requested one by what was allowed when it started. `input.mouse()` and `ui.connect()` go by it.
+Method handlers can apply the same rule: `callingRun()` is the run whose call is being handled (0 outside a handler; an asynchronous handler sees it only until it returns; code run by a nested event loop the handler started, such as a dialog's `exec()`, sees 0 or the run of the handler that loop called), and `isExternalRun(callingRun())` tells whether it is a requested one. `isEventAllowedForRun(callingRun(), name)` applies the opt-in as the run's `on()` does: true for a run that is not requested, and for a requested one by what was allowed when it started. `input.mouse()` and `ui.connect()` go by it.
 
 ### Events of your own, without widgets
 
@@ -1589,6 +1602,8 @@ What the sections above did not need.
 | `postEvent(name, data)`, `postEvent(id, name, data)` | An event for every run with a handler for `name`, or for the one run. See [Events](#events-keys-mouse-and-your-own) |
 | `allowEventForRequestedRuns(name, allow)`, `isEventAllowedForRequestedRuns(name)`, `isEventAllowedForRun(id, name)` | Which events requested runs get, and whether one run gets an event. See [Requested runs get no events](#requested-runs-get-no-events) |
 | `callingRun()` | In a method's handler: the run that called it; 0 elsewhere |
+| `abandon()` | Stops every run and waits for none: each ends at once with phase `cancelled` (one whose thread was over already with its own result), its callback called. A run whose thread has not ended yet is let go of and deletes itself when it does - for an exit that must not wait for a hanging script |
+| `setShutdownTimeout(ms)`, `shutdownTimeout()` | How long the destructor waits for the stopped runs (default 3000 ms; negative: as long as it takes). The stop interrupts the JavaScript engine; a run still going after the timeout is let go of, as by `abandon()`, with a warning |
 | `addExtension(extension)`, `removeExtension(name)`, `extensions()` | Objects of the application in every new run. See [Extensions](#extensions-objects-of-your-own) |
 | `setExtensionEnabled(name, bool)`, `allowExtensionForRequestedRuns(name, allow)` | Which runs get an extension |
 

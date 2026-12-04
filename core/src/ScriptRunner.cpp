@@ -39,8 +39,18 @@ const char* const kPrelude = R"JS((function(native){
                 var r = JSON.parse(native.call(name,
                     JSON.stringify(Array.prototype.slice.call(arguments)),
                     trace ? new Error().stack : ''));
-                if (r.e !== undefined) throw new Error(r.e);
-                return r.v;
+                if (r.e === undefined) return r.v;
+                var err = new Error(r.e);
+                // ScriptCompletion::fail(message, details): e.reason, e.code, ...
+                // Nothing that would change what an Error is or does.
+                var d = r.d || {};
+                for (var k in d) {
+                    if (k === 'message' || k === 'name' || k === 'stack' || k === '__proto__'
+                        || k === 'constructor' || k in Error.prototype)
+                        continue;
+                    Object.defineProperty(err, k, {value: d[k], enumerable: true, writable: true, configurable: true});
+                }
+                throw err;
             };
         },
         step: function(line, read){ native.step(line, read); },
@@ -353,6 +363,10 @@ QJsonObject ScriptRunner::stoppedResult(const QString& reason) const
     if (reason == QLatin1String("timeout"))
         return {{"status", "error"}, {"phase", "limit"},
                 {"message", "the script ran into its time limit and was stopped"}};
+    if (reason == QLatin1String("memory"))
+        return {{"status", "error"}, {"phase", "limit"},
+                {"message", QStringLiteral("the script used more than %1 MB of memory and was stopped")
+                                .arg(m_config.maxMemoryMb)}};
     if (reason == QLatin1String("approval"))
         return {{"status", "error"}, {"phase", "approval"}, {"message", m_limitMessage}};
     return {{"status", "error"}, {"phase", "cancelled"}, {"message", "the script was stopped"}};
@@ -759,7 +773,7 @@ QString ScriptRunner::handleCall(const QString& name, const QString& argsJson, c
     // ---- handled here, without asking the application
     if (method.local) {
         if (name == QLatin1String("log") || name == QLatin1String("print")
-            || name == QLatin1String("console.log")) {
+            || name == QLatin1String("console.log") || name == QLatin1String("__log")) {
             writeLog(logText(argsJson));
         } else if (name == QLatin1String("progress")) {
             const QJsonArray args = QJsonDocument::fromJson(argsJson.toUtf8()).array();

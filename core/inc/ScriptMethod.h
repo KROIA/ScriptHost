@@ -145,6 +145,13 @@ public:
     ScriptCompletion() = default;
     void finish(const QJsonValue& value = QJsonValue()) const;
     void fail(const QString& message) const;
+    // Fails the call; the Error the script catches carries the properties of
+    // `details` as well (`e.reason`, `e.code`) - all but message, name and stack.
+    void fail(const QString& message, const QJsonObject& details) const;
+    // True once the run that called the method was stopped - stop(), a limit,
+    // the engine going away: nobody waits for the answer any more, and a
+    // handler that works long can give up. Any thread.
+    bool isCancelled() const;
 
 private:
     friend class ScriptEngine;
