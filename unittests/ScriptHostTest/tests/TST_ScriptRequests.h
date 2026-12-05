@@ -13,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTextBlock>
@@ -36,6 +37,7 @@ public:
         ADD_TEST(TST_ScriptRequests::testApprovalWithoutHandler);
         ADD_TEST(TST_ScriptRequests::testApprovalDialog);
         ADD_TEST(TST_ScriptRequests::testApprovalDialogListsExtensions);
+        ADD_TEST(TST_ScriptRequests::testApprovalDialogNoNestedLoop);
     }
 
 private:
@@ -43,7 +45,7 @@ private:
     using Db = TestSupport::Db;
 
     // Calls `act` with the approval dialog once it is open. Polls, because the
-    // dialog opens inside requestRun(), in a nested event loop.
+    // dialog opens while TestSupport::request() spins.
     static void onApprovalDialog(std::function<void(QDialog*)> act, int attempts = 100)
     {
         QTimer::singleShot(50, qApp, [act, attempts]() {
@@ -629,6 +631,41 @@ private:
         TEST_COMPARE(result["result"].toInt(), 2);
         TestSupport::spin([]() { return false; }, 700);
         TEST_ASSERT(!dialogSeen);
+    }
+
+    // GitHub #2: the dialog runs no nested event loop: requestRun() returns
+    // with the dialog open, the answer follows when it closes.
+    TEST_FUNCTION(testApprovalDialogNoNestedLoop)
+    {
+        TEST_START;
+
+        Engine engine;
+        Db db;
+        TestSupport::registerDb(engine, db);
+        engine.setApproval(Engine::Approval::Always);
+        ScriptHost::useApprovalDialog(&engine);
+        TEST_ASSERT(bool(engine.approvalHandler()));
+
+        QJsonObject result;
+        bool done = false;
+        engine.requestRun(TestSupport::codeRequest("return 3;"), [&](const QJsonObject& r) {
+            result = r;
+            done = true;
+        });
+        QDialog* dialog = nullptr;
+        for (QWidget* widget : QApplication::topLevelWidgets()) {
+            if (widget->objectName() == "scripthost_scriptApprovalDialog" && widget->isVisible())
+                dialog = qobject_cast<QDialog*>(widget);
+        }
+        TEST_ASSERT(dialog != nullptr);     // open, and requestRun() has returned
+        TEST_ASSERT(!done);
+        if (!dialog)
+            return;
+        QPointer<QDialog> gone(dialog);
+        dialog->findChild<QPushButton*>("scripthost_scriptApprovalRun")->click();
+        TestSupport::spin([&]() { return done && !gone; });
+        TEST_COMPARE(result["result"].toInt(), 3);
+        TEST_ASSERT(!gone);                 // deleted on close
     }
 };
 

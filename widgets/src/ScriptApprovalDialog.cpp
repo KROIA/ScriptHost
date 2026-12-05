@@ -13,6 +13,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
+#include <memory>
 
 namespace ScriptHost
 {
@@ -25,7 +26,13 @@ using Engine = ScriptEngine;
 void askUser(Engine* engine, QWidget* parent, const Engine::ApprovalRequest& request,
              const std::function<void(const Engine::ApprovalDecision&)>& decide)
 {
-    QDialog dialog(parent);
+    // Opened with open(), not exec(): no nested event loop, so the caller
+    // (often a socket's readyRead) returns at once. The decision follows from
+    // finished(). The dialog closes without a decision when the engine goes.
+    auto* dialogPtr = new QDialog(parent);
+    QDialog& dialog = *dialogPtr;
+    dialog.setAttribute(Qt::WA_DeleteOnClose);
+    QObject::connect(engine, &QObject::destroyed, &dialog, &QObject::deleteLater);
     dialog.setObjectName(QStringLiteral("scripthost_scriptApprovalDialog"));
     ScriptUi::hideWidget(&dialog);  // scripts must not read what they are to be approved for
     dialog.setWindowTitle(QStringLiteral("Run script?"));
@@ -110,9 +117,9 @@ void askUser(Engine* engine, QWidget* parent, const Engine::ApprovalRequest& req
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    Engine::RunId testRun = 0;
+    auto testRun = std::make_shared<Engine::RunId>(0);
     QObject::connect(testButton, &QPushButton::clicked, &dialog,
-                     [engine, request, output, testButton, runButton, &testRun]() {
+                     [engine, request, output, testButton, runButton, testRun]() {
         Engine::RunOptions options;
         options.name = request.name;
         options.args = request.args;
@@ -121,7 +128,7 @@ void askUser(Engine* engine, QWidget* parent, const Engine::ApprovalRequest& req
         runButton->setEnabled(false);
         QPointer<QPlainTextEdit> out(output);
         QPointer<QPushButton> test(testButton), runAgain(runButton);
-        testRun = engine->run(request.code, options, [out, test, runAgain](const QJsonObject& result) {
+        *testRun = engine->run(request.code, options, [out, test, runAgain](const QJsonObject& result) {
             if (!out)
                 return;
             out->setPlainText(QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Indented)));
@@ -131,24 +138,29 @@ void askUser(Engine* engine, QWidget* parent, const Engine::ApprovalRequest& req
         });
     });
 
-    Engine::ApprovalDecision decision;
-    decision.approved = dialog.exec() == QDialog::Accepted;
-    decision.reason = reason->text().trimmed();
-    decision.rememberForSession = decision.approved && remember->isChecked();
-    // A test run still going when the dialog closes must not block the real
-    // one: it is stopped, and the decision takes effect once it has ended.
-    if (engine->isRunning(testRun)) {
-        engine->stop(testRun);
-        auto* once = new QObject(engine);
-        QObject::connect(engine, &Engine::runFinished, once, [once, testRun, decide, decision](Engine::RunId id) {
-            if (id != testRun)
-                return;
-            once->deleteLater();
-            decide(decision);
-        });
-        return;
-    }
-    decide(decision);
+    QObject::connect(&dialog, &QDialog::finished, engine,
+                     [engine, reason, remember, testRun, decide](int result) {
+        Engine::ApprovalDecision decision;
+        decision.approved = result == QDialog::Accepted;
+        decision.reason = reason->text().trimmed();
+        decision.rememberForSession = decision.approved && remember->isChecked();
+        // A test run still going when the dialog closes must not block the real
+        // one: it is stopped, and the decision takes effect once it has ended.
+        const Engine::RunId test = *testRun;
+        if (engine->isRunning(test)) {
+            engine->stop(test);
+            auto* once = new QObject(engine);
+            QObject::connect(engine, &Engine::runFinished, once, [once, test, decide, decision](Engine::RunId id) {
+                if (id != test)
+                    return;
+                once->deleteLater();
+                decide(decision);
+            });
+            return;
+        }
+        decide(decision);
+    });
+    dialog.open();
 }
 
 } // namespace

@@ -246,6 +246,8 @@ public:
     // fails with {"phase":"approval"}. ScriptHostWidgets has a dialog for it:
     // useApprovalDialog().
     void setApprovalHandler(ApprovalHandler handler);
+    // The installed handler (empty without one), e.g. to wrap it.
+    ApprovalHandler approvalHandler() const { return m_approvalHandler; }
 
     // ---- The user's choices, for the application to store ------------------
     // {"enabled": bool, "approval": {"<kind>": bool}, "methods": {"<name>": bool}}

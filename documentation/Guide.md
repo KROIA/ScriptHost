@@ -1447,9 +1447,9 @@ With ScriptHostWidgets, one call installs a dialog:
 ScriptHost::useApprovalDialog(engine, mainWindow);   // the window it opens over; may be deleted first
 ```
 
-The dialog shows who asks, the code, the arguments and the methods the script uses, marked as reading or changing. The user can run it, test-run it (a dry run, with the result shown in the dialog) or decline with a reason that goes back to the requester. "Do not ask again for this script in this session" remembers the exact code. `useApprovalDialog` sets the engine's approval handler, so it replaces one set before.
+The dialog shows who asks, the code, the arguments and the methods the script uses, marked as reading or changing. The user can run it, test-run it (a dry run, with the result shown in the dialog) or decline with a reason that goes back to the requester. "Do not ask again for this script in this session" remembers the exact code. `useApprovalDialog` sets the engine's approval handler, so it replaces one set before. The dialog opens with `open()`, not `exec()`: `requestRun()` returns at once, no nested event loop runs (safe to call from a socket's `readyRead`), and the answer goes to the requester when the user closes the dialog. It closes without an answer when the engine is deleted.
 
-`setApprovalHandler(handler)` sets the application's own handler instead; `nullptr` removes it. The handler gets an `ApprovalRequest` and may call `decide` later, from a window of its own:
+`setApprovalHandler(handler)` sets the application's own handler instead; `nullptr` removes it. `approvalHandler()` returns the installed one, for example to wrap it. The handler gets an `ApprovalRequest` and may call `decide` later, from a window of its own:
 
 | `ApprovalRequest` | |
 |---|---|
@@ -1599,6 +1599,7 @@ What the sections above did not need.
 | `runs()`, `clearRuns()` | The finished runs of the session (the latest 100), oldest first, as `RunRecord`: `id`, `started`, `name`, `code`, `args`, `result`, `dryRun`, `external` |
 | `setOutput(device)`, `output()` | Where log lines are written besides `runLog`. See [Output](#output) |
 | `setApprovalHandler(handler)` | Decides requested runs that need approval. See [Approval](#approval) |
+| `approvalHandler()` | The installed approval handler, empty without one |
 | `postEvent(name, data)`, `postEvent(id, name, data)` | An event for every run with a handler for `name`, or for the one run. See [Events](#events-keys-mouse-and-your-own) |
 | `allowEventForRequestedRuns(name, allow)`, `isEventAllowedForRequestedRuns(name)`, `isEventAllowedForRun(id, name)` | Which events requested runs get, and whether one run gets an event. See [Requested runs get no events](#requested-runs-get-no-events) |
 | `callingRun()` | In a method's handler: the run that called it; 0 elsewhere |
