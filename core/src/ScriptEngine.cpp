@@ -1754,14 +1754,16 @@ void ScriptEngine::requestRun(const Request& request, RunCallback done, std::fun
     const ScriptKind kind = dryRun ? ScriptKind::DryRun
                             : saved ? (changes ? ScriptKind::SavedChanging : ScriptKind::SavedReading)
                                     : (changes ? ScriptKind::NewChanging : ScriptKind::NewReading);
-    const bool needsApproval = !m_approvedThisSession.contains(hash) && isApprovalRequired(kind);
+    const bool forcedReadOnly = request.readOnlyOnly;
+    const bool needsApproval = !forcedReadOnly && !m_approvedThisSession.contains(hash)
+                               && isApprovalRequired(kind);
     // Unasked as a reading script means: judged harmless from its source.
     // Held to that while it runs, where a changing one would have been asked for.
     const bool heldToReading = !dryRun && !changes
         && isApprovalRequired(saved ? ScriptKind::SavedChanging : ScriptKind::NewChanging);
 
     const QPointer<ScriptEngine> self(this);
-    auto start = [self, code, name, args, dryRun, heldToReading, finish](bool approved) {
+    auto start = [self, code, name, args, dryRun, heldToReading, forcedReadOnly, finish](bool approved) {
         if (!self)
             return;
         RunOptions options;
@@ -1769,7 +1771,7 @@ void ScriptEngine::requestRun(const Request& request, RunCallback done, std::fun
         options.args = args;
         options.dryRun = dryRun;
         options.external = true;
-        options.readOnlyOnly = heldToReading && !approved;
+        options.readOnlyOnly = forcedReadOnly || (heldToReading && !approved);
         self->run(code, options, finish);
     };
 

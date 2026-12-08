@@ -392,6 +392,10 @@ public:
         QString     name;               // instead of code: a saved script (library())
         QJsonObject args;
         bool        dryRun = false;
+        // Every method that changes something fails the script (RunOptions::
+        // readOnlyOnly), and no approval is asked: nothing can change. For an
+        // application that holds the model's runs to reading.
+        bool        readOnlyOnly = false;
     };
     // A run somebody else asks for. The script is checked first (a mistake
     // comes back as {"status":"error","phase":"syntax"|"check",...} and the

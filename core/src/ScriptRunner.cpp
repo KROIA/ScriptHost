@@ -819,7 +819,8 @@ QString ScriptRunner::handleCall(const QString& name, const QString& argsJson, c
     };
     if (m_config.readOnlyOnly && !method.readOnly) {
         return exceed(QStringLiteral("approval"),
-                      QStringLiteral("'%1' changes something, and the script ran without the approval that needs").arg(name));
+                      QStringLiteral("'%1' changes something, and this run may only read (read-only: unapproved, or "
+                                     "held to reading by the application)").arg(name));
     }
     if (m_config.maxCalls > 0 && ++m_callCount > m_config.maxCalls) {
         return exceed(QStringLiteral("limit"),

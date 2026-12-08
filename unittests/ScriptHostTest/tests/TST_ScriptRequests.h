@@ -32,6 +32,7 @@ public:
         ADD_TEST(TST_ScriptRequests::testSavedScriptByName);
         ADD_TEST(TST_ScriptRequests::testApprovalAlways);
         ADD_TEST(TST_ScriptRequests::testApprovalForChangingScripts);
+        ADD_TEST(TST_ScriptRequests::testReadOnlyRequest);
         ADD_TEST(TST_ScriptRequests::testApprovalPerKind);
         ADD_TEST(TST_ScriptRequests::testAbandonedRequest);
         ADD_TEST(TST_ScriptRequests::testApprovalWithoutHandler);
@@ -285,6 +286,41 @@ private:
         result = TestSupport::request(engine, TestSupport::codeRequest("return db.nothing();"));
         TEST_COMPARE(requests.size(), 3);
         TEST_COMPARE(result["phase"].toString(), QString("check"));
+    }
+
+    // Request::readOnlyOnly: a changing method fails the script, nobody is
+    // asked; a reading script runs as before.
+    TEST_FUNCTION(testReadOnlyRequest)
+    {
+        TEST_START;
+
+        Engine engine;
+        Db db;
+        TestSupport::registerDb(engine, db);
+        engine.setApproval(Engine::Approval::Always);
+        int asked = 0;
+        engine.setApprovalHandler([&](const Engine::ApprovalRequest&,
+                                      std::function<void(const Engine::ApprovalDecision&)> decide) {
+            ++asked;
+            Engine::ApprovalDecision decision;
+            decision.approved = true;
+            decide(decision);
+        });
+
+        Engine::Request req = TestSupport::codeRequest("db.setStatus('o1', 'archived'); return 1;");
+        req.readOnlyOnly = true;
+        QJsonObject result = TestSupport::request(engine, req);
+        TEST_COMPARE(asked, 0);
+        TEST_COMPARE(result["status"].toString(), QString("error"));
+        TEST_ASSERT(QJsonDocument(result).toJson().contains("may only read"));
+        TEST_COMPARE(db.archived(), 0);
+
+        req = TestSupport::codeRequest("return db.list().length;");
+        req.readOnlyOnly = true;
+        result = TestSupport::request(engine, req);
+        TEST_COMPARE(asked, 0);
+        TEST_COMPARE(result["status"].toString(), QString("ok"));
+        TEST_COMPARE(result["result"].toInt(), 6);
     }
 
     TEST_FUNCTION(testApprovalForChangingScripts)
