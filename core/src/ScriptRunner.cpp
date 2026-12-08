@@ -634,7 +634,9 @@ bool ScriptRunner::callScript(const QJSValue& fn, const QJSValueList& args)
 
 QJsonObject ScriptRunner::failure(const QJSValue& outcome, QJsonObject& payload) const
 {
-    if (outcome.property(0).strictlyEquals(m_done)) {
+    // A stop that interrupts the prelude leaves m_done undefined, and every
+    // call then gives undefined too: that is no return.
+    if (m_done.isObject() && outcome.property(0).strictlyEquals(m_done)) {
         payload = QJsonDocument::fromJson(outcome.property(1).toString().toUtf8()).object();
         return QJsonObject();
     }
